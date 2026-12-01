@@ -1,6 +1,7 @@
 import React, { useReducer, useState } from 'react';
-import { api, params } from '../api/client.js';
-import { ActionForm, Badge, Box, Dialog, Feedback, Field, List, SearchField, Table, Title, roles, useDebounced } from '../components/ui.jsx';
+import { api, params, setSession } from '../api/client.js';
+import { ActionForm, Badge, Box, Dialog, Feedback, Field, List, Loading, SearchField, Table, Title, roles,
+  useDebounced, useDetail } from '../components/ui.jsx';
 import { Icon } from '../components/icons.jsx';
 
 export default function Accounts({ user }) {
@@ -52,27 +53,50 @@ export default function Accounts({ user }) {
         </List>
       </Box>
     </div>
-    {panel?.create && <Dialog title="Cấp tài khoản" onClose={() => setPanel(null)}>
-      <ActionForm label="Tạo tài khoản" icon="plus" run={async body => {
-        await api('/accounts', { method: 'POST', body });
-        completed('Đã lưu. Tài khoản đã được tạo.');
-      }}>
-        <Field label="Tên đăng nhập" name="username" required />
-        <Field label="Họ tên" name="fullName" required />
-        <label className="field">Vai trò<select name="role" defaultValue="EMPLOYEE">
-          <option value="EMPLOYEE">Nhân viên</option>{admin && <option value="DIRECTOR">Giám đốc</option>}
-        </select></label>
-        <Field label="Mật khẩu ban đầu" name="initialPassword" type="password" autoComplete="new-password" minLength={12} required
-          hint="Nhập ít nhất 12 ký tự." />
-      </ActionForm>
-    </Dialog>}
+    {panel?.create && <CreateAccountDialog admin={admin} onClose={() => setPanel(null)} onCreated={() => completed('Đã lưu. Tài khoản đã được tạo.')} />}
     {panel?.account && <AccountDialog account={panel.account} user={user} close={() => setPanel(null)} completed={completed} />}
   </>;
+}
+
+function validatePassword(value) {
+  const missing = [];
+  if (value.length < 8) missing.push('tối thiểu 8 ký tự');
+  if (!/\p{Lu}/u.test(value)) missing.push('1 chữ cái viết hoa');
+  if (!/[^\p{L}\p{N}\s]/u.test(value)) missing.push('1 ký tự đặc biệt');
+  if (new TextEncoder().encode(value).length > 72) missing.push('tối đa 72 byte');
+  return missing.length ? 'Mật khẩu chưa đạt yêu cầu: ' + missing.join(', ') + '.' : '';
+}
+
+export function CreateAccountDialog({ admin = false, onClose, onCreated }) {
+  const [password, setPassword] = useState('');
+  const [touched, setTouched] = useState(false);
+  const passwordError = validatePassword(password);
+  const showError = (touched || password.length > 0) ? passwordError : '';
+  return <Dialog title="Cấp tài khoản" onClose={onClose}>
+    <ActionForm label="Tạo tài khoản" icon="plus" run={async body => {
+      if (passwordError) { setTouched(true); return false; }
+      await api('/accounts', { method: 'POST', body });
+      onCreated();
+    }}>
+      <Field label="Tên đăng nhập" name="username" required />
+      <Field label="Họ tên" name="fullName" required />
+      <label className="field">Vai trò<select name="role" defaultValue="EMPLOYEE">
+        <option value="EMPLOYEE">Nhân viên</option>{admin && <option value="DIRECTOR">Giám đốc</option>}
+      </select></label>
+      <Field label="Mật khẩu ban đầu" name="initialPassword" type="password" autoComplete="new-password"
+        value={password} onChange={event => setPassword(event.target.value)} onBlur={() => setTouched(true)}
+        error={showError} required hint="Tối thiểu 8 ký tự, gồm ít nhất 1 chữ cái viết hoa và 1 ký tự đặc biệt." />
+    </ActionForm>
+  </Dialog>;
 }
 
 function AccountDialog({ account, user, close, completed }) {
   const path = '/accounts/' + account.id;
   const [deactivating, setDeactivating] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [touched, setTouched] = useState(false);
+  const passwordError = validatePassword(newPassword);
+  const showError = (touched || newPassword.length > 0) ? passwordError : '';
   return <Dialog title={account.fullName} onClose={close}>
     <div className="inline"><Badge tone="info">{roles[account.role]}</Badge>
       <Badge tone={account.active ? 'success' : 'neutral'}>{account.active ? 'Hoạt động' : 'Vô hiệu hóa'}</Badge></div>
@@ -88,11 +112,14 @@ function AccountDialog({ account, user, close, completed }) {
     </ActionForm>
     <div className="form-divider">
       <ActionForm label="Đặt lại mật khẩu" variant="secondary" run={async body => {
+        if (passwordError) { setTouched(true); return false; }
         await api(path + '/reset-password', { method: 'POST', body: { ...body, version: account.version } });
         completed('Đã đặt lại mật khẩu.');
       }}>
-        <Field label="Mật khẩu mới" name="newPassword" type="password" autoComplete="new-password" required
-          hint="Đặt lại mật khẩu sẽ thu hồi các phiên đang hoạt động." />
+        <Field label="Mật khẩu mới" name="newPassword" type="password" autoComplete="new-password"
+          value={newPassword} onChange={event => setNewPassword(event.target.value)} onBlur={() => setTouched(true)}
+          error={showError} required
+          hint="Tối thiểu 8 ký tự, gồm ít nhất 1 chữ cái viết hoa và 1 ký tự đặc biệt. Đặt lại mật khẩu sẽ thu hồi các phiên đang hoạt động." />
       </ActionForm>
     </div>
     {account.active && account.id !== user.accountId && <div className="form-divider">
@@ -108,4 +135,64 @@ function AccountDialog({ account, user, close, completed }) {
       </div> : <button type="button" className="danger-button" onClick={() => setDeactivating(true)}>Vô hiệu hóa tài khoản</button>}
     </div>}
   </Dialog>;
+}
+
+export function Profile() {
+  const [revision, reload] = useReducer(value => value + 1, 0);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [touched, setTouched] = useState(false);
+  const { data, error } = useDetail('/accounts/me', revision);
+  if (error) return <Feedback retry={reload}>{error.message}</Feedback>;
+  if (!data) return <Loading>Đang tải hồ sơ cá nhân…</Loading>;
+  const passwordError = validatePassword(newPassword);
+  const showError = (touched || newPassword.length > 0) ? passwordError : '';
+  const confirmError = confirmPassword.length > 0 && confirmPassword !== newPassword ? 'Mật khẩu nhập lại chưa khớp.' : '';
+  return <>
+    <Title title="Hồ sơ cá nhân" description="Xem, cập nhật thông tin liên hệ và tự đổi mật khẩu đăng nhập của bạn." />
+    <div className="page-stack">
+      <Box title="Thông tin tài khoản" icon="users" actions={<div className="inline">
+        <Badge tone="info">{roles[data.role] ?? data.role}</Badge>
+        <Badge tone={data.active ? 'success' : 'neutral'}>{data.active ? 'Hoạt động' : 'Vô hiệu hóa'}</Badge>
+      </div>}>
+        <ActionForm key={data.version} label="Lưu hồ sơ" icon="check" run={async body => {
+          await api('/accounts/me', { method: 'PATCH', body: { ...body, version: data.version } });
+          reload();
+          return 'Đã cập nhật hồ sơ cá nhân.';
+        }}>
+          <Field label="Tên đăng nhập" name="username" value={data.username} readOnly disabled />
+          <Field label="Họ tên" name="fullName" defaultValue={data.fullName} required />
+          <div className="grid">
+            <Field label="Email" type="email" name="email" autoComplete="email" defaultValue={data.email ?? ''} />
+            <Field label="Điện thoại" type="tel" name="phone" autoComplete="tel" defaultValue={data.phone ?? ''} />
+          </div>
+        </ActionForm>
+      </Box>
+      <Box title="Đổi mật khẩu" icon="shield">
+        <ActionForm reset label="Đổi mật khẩu" variant="secondary" icon="check" run={async body => {
+          if (passwordError) { setTouched(true); return false; }
+          if (body.newPassword !== body.confirmPassword) {
+            throw new Error('Mật khẩu nhập lại chưa khớp.');
+          }
+          const grant = await api('/accounts/me/password', {
+            method: 'POST',
+            body: { currentPassword: body.currentPassword, newPassword: body.newPassword, version: data.version },
+          });
+          setSession(grant);
+          setNewPassword('');
+          setConfirmPassword('');
+          setTouched(false);
+          reload();
+          return 'Đã đổi mật khẩu thành công.';
+        }}>
+          <Field label="Mật khẩu hiện tại" name="currentPassword" type="password" autoComplete="current-password" required />
+          <Field label="Mật khẩu mới" name="newPassword" type="password" autoComplete="new-password"
+            value={newPassword} onChange={event => setNewPassword(event.target.value)} onBlur={() => setTouched(true)}
+            error={showError} required hint="Tối thiểu 8 ký tự, gồm ít nhất 1 chữ cái viết hoa và 1 ký tự đặc biệt." />
+          <Field label="Nhập lại mật khẩu mới" name="confirmPassword" type="password" autoComplete="new-password"
+            value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} error={confirmError} required />
+        </ActionForm>
+      </Box>
+    </div>
+  </>;
 }

@@ -79,7 +79,7 @@ try {
 
   const tag = randomBytes(5).toString('hex');
   const employee = 'browser-' + tag;
-  const password = randomBytes(24).toString('base64url');
+  const password = randomBytes(24).toString('base64url') + 'A!';
   await button('Cấp tài khoản').click();
   const accountForm = page.getByRole('dialog', { name: 'Cấp tài khoản' });
   await accountForm.getByLabel('Tên đăng nhập', { exact: true }).fill(employee);
@@ -94,12 +94,13 @@ try {
   await button('Tạo dự án').click();
   const projectForm = page.getByRole('dialog', { name: 'Tạo dự án mới' });
   const projectName = 'Dự án thử giao diện ' + tag;
-  await projectForm.getByLabel('Mã dự án', { exact: true }).fill('UX-' + tag);
   await projectForm.getByLabel('Tên dự án', { exact: true }).fill(projectName);
+  await projectForm.getByLabel('Số hiệu văn bản', { exact: true }).fill('VB-' + tag);
   const createResponse = page.waitForResponse(response => response.url().endsWith('/api/v1/projects') && response.request().method() === 'POST');
   await button('Tạo dự án', projectForm).click();
-  const { projectId } = await (await createResponse).json();
+  const { projectId, identityKey } = await (await createResponse).json();
   assert.ok(projectId);
+  assert.match(String(identityKey), /^\d+$/);
   await button('Mở dự án').click();
   await page.getByRole('heading', { name: 'Quy trình 12 bước' }).waitFor();
   assert.equal(await page.locator('.step-card:disabled').count(), 12);
@@ -128,11 +129,10 @@ try {
     ])),
   });
   await button('Tải lên và trích xuất').click();
-  await button('Kiểm tra và sửa').click();
+  await button('Sửa').click();
   const draft = page.getByRole('dialog', { name: 'Hồ sơ thử trình duyệt' });
-  await draft.getByRole('region', { name: 'Dữ liệu gốc và vị trí nguồn' }).waitFor();
-  await draft.getByLabel('Diện tích (m²)', { exact: true }).fill('43');
-  await button('Lưu chỉnh sửa', draft).click();
+  await draft.getByLabel('Diện tích dự kiến thu hồi', { exact: true }).fill('43');
+  await button('Lưu', draft).click();
   await page.getByRole('checkbox', { name: 'Chọn Hồ sơ thử trình duyệt' }).check();
   await button('Xác nhận 1 dòng đã chọn').click();
   await page.locator('.badge').filter({ hasText: /^Đã xác nhận$/ }).first().waitFor();
@@ -163,12 +163,8 @@ try {
   await button('Mở dự án').click();
   await page.getByRole('button', { name: /^Bước 01/ }).click();
   const citizens = page.getByRole('region', { name: 'Người dân và thửa đất' });
-  await button('Chi tiết', citizens).click();
-  const result = page.getByRole('dialog', { name: 'Hồ sơ thử trình duyệt' });
-  await result.getByRole('cell', { name: '43', exact: true }).waitFor();
-  await result.getByLabel('Kết quả').selectOption('GREEN');
-  await button('Lưu kết quả', result).click();
-  await citizens.getByText('Thành công', { exact: true }).waitFor();
+  await button('Đồng ý', citizens).click();
+  await citizens.getByText('Đồng ý', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
   console.log('PASS React browser: three roles, keyboard and history navigation, reports, responsive view, project, schedule approval, Office review and result update');
 } finally {

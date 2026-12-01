@@ -1,6 +1,6 @@
 import React, { useReducer, useRef, useState } from 'react';
 import { api, params } from '../api/client.js';
-import { ActionForm, Box, Dialog, Feedback, Field, List, SearchField, Table, useDebounced, useEmployeeNames } from '../components/ui.jsx';
+import { ActionForm, Badge, Box, Dialog, Feedback, Field, List, SearchField, Table, useDebounced, useEmployeeNames } from '../components/ui.jsx';
 
 export default function ProjectCitizens({ projectId, director, onChanged }) {
   const [search, setSearch] = useState('');
@@ -10,7 +10,7 @@ export default function ProjectCitizens({ projectId, director, onChanged }) {
   const [revision, reload] = useReducer(value => value + 1, 0);
   const requestKey = useRef(null);
   const term = useDebounced(search);
-  const names = useEmployeeNames();
+  const names = useEmployeeNames(director);
   const path = '/projects/' + projectId + '/citizens';
   function changed() { reload(); onChanged(); }
   async function save(values) {
@@ -33,19 +33,26 @@ export default function ProjectCitizens({ projectId, director, onChanged }) {
       setSaving(false);
     }
   }
-  return <Box title="Tất cả người dân trong dự án" icon="users" actions={!director &&
+  return <Box title={director ? 'Tất cả người dân trong dự án' : 'Hồ sơ người dân tôi phụ trách'} icon="users" actions={!director &&
     <button type="button" className="primary" onClick={() => {
       requestKey.current = crypto.randomUUID();
       setEditor({});
     }}>Thêm người dân</button>}>
     <SearchField label="Tìm theo họ tên hoặc mã người dân" value={search} onChange={setSearch} />
     <List path={path + params({ search: term })} refresh={revision} empty="Dự án chưa có người dân phù hợp.">
-      {items => <Table label="Danh sách người dân trong dự án" head={['Họ và tên', 'Mã người dân', 'Địa chỉ', 'Nhân viên phụ trách', 'Bước hoàn thành', '']} rows={items.map(person => [
-        person.projectCitizenId, person.fullName, person.identityKey, person.address,
-        names[person.employeeId] || 'Thành viên dự án', person.completed + '/12',
-        !director && person.editable ?
-          <button type="button" className="text-button" onClick={() => setEditor(person)}>Chi tiết</button> : null,
-      ])} />}
+      {items => <Table label="Danh sách người dân trong dự án"
+        head={director
+          ? ['Họ và tên', 'Mã người dân', 'Địa chỉ', 'Nhân viên phụ trách', 'Bước hoàn thành', '']
+          : ['Họ và tên', 'Mã người dân', 'Địa chỉ', 'Bước hoàn thành', '']}
+        rows={items.map(person => {
+          const progressCell = person.rejectedStep != null
+            ? <div className="inline"><span>{person.completed + '/12'}</span><Badge tone="danger">{'Cưỡng chế · Bước ' + String(person.rejectedStep).padStart(2, '0')}</Badge></div>
+            : person.completed + '/12';
+          return director
+            ? [person.projectCitizenId, person.fullName, person.identityKey, person.address, names[person.employeeId] || 'Thành viên dự án', progressCell, null]
+            : [person.projectCitizenId, person.fullName, person.identityKey, person.address, progressCell,
+              person.editable ? <button type="button" className="text-button" onClick={() => setEditor(person)}>Chi tiết</button> : null];
+        })} />}
     </List>
     {editor && <Dialog title={editor.projectCitizenId ? 'Chi tiết người dân' : 'Thêm người dân'} onClose={() => setEditor(null)}>
       <ActionForm label="Lưu người dân" run={save}>

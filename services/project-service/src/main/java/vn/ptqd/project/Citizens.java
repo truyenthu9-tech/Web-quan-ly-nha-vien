@@ -43,18 +43,22 @@ class Citizens {
     Map<String,Object> list(@PathVariable UUID p, @RequestParam(defaultValue="") String search,
         @RequestParam(defaultValue="0") int page, @RequestParam(defaultValue="20") int size) {
         read(p);
+        Actor actor = Actor.current();
+        boolean director = "DIRECTOR".equals(actor.role());
         return s.page("""
             SELECT pc.id AS "projectCitizenId",pc.version,c.full_name AS "fullName",
             c.identity_key AS "identityKey",c.address,m.employee_id AS "employeeId",
             (m.employee_id=?) AS editable,
             (SELECT count(*) FROM parcel z WHERE z.project_citizen_id=pc.id) AS "parcelCount",
-            (SELECT count(*) FROM step_result r WHERE r.project_citizen_id=pc.id AND r.status='GREEN') AS completed
+            (SELECT count(*) FROM step_result r WHERE r.project_citizen_id=pc.id AND r.status='GREEN') AS completed,
+            (SELECT min(r.step_no) FROM step_result r WHERE r.project_citizen_id=pc.id AND r.status='RED') AS "rejectedStep"
             FROM project_citizen pc JOIN project_person c ON c.project_citizen_id=pc.id
             JOIN assignment a ON a.project_citizen_id=pc.id AND a.ended_at IS NULL
             JOIN membership m ON m.id=a.membership_id
-            WHERE pc.project_id=? AND (strpos(lower(c.full_name),lower(?))>0 OR strpos(lower(coalesce(c.identity_key,'')),lower(?))>0)
+            WHERE pc.project_id=? AND (? OR m.employee_id=?)
+              AND (strpos(lower(c.full_name),lower(?))>0 OR strpos(lower(coalesce(c.identity_key,'')),lower(?))>0)
             ORDER BY c.full_name,pc.id
-            """,page,size,Actor.current().id(),p,search,search);
+            """,page,size,actor.id(),p,director,actor.id(),search,search);
     }
     @PostMapping
     Map<String,Object> create(@PathVariable UUID p, @Valid @RequestBody Profile input,

@@ -13,10 +13,12 @@ import org.springframework.beans.factory.annotation.Value;
 @Transactional
 class Projects {
     private final ProjectStore s;
-    private final String identity,join;
-    Projects(ProjectStore s,@Value("${ptqd.identity}") String identity,@Value("${ptqd.join}") String join) {this.s=s;this.identity=identity;this.join=join;}
-    record Create(@NotBlank String name,String documentRef,@NotBlank String identityKey,@PositiveOrZero Integer assignedTarget) {}
+    private final IdentityClient identity;
+    private final String identityPolicy,join;
+    Projects(ProjectStore s,IdentityClient identity,@Value("${ptqd.identity}") String identityPolicy,@Value("${ptqd.join}") String join) {this.s=s;this.identity=identity;this.identityPolicy=identityPolicy;this.join=join;}
+    record Create(@NotBlank String name,String documentRef,String identityKey,@PositiveOrZero Integer assignedTarget) {}
     record Join(@NotBlank String confirmationRef,@PositiveOrZero Integer assignedTarget) {}
+    record Share(@NotNull UUID employeeId,@PositiveOrZero Integer assignedTarget) {}
     @GetMapping("/candidates")
     Map<String,Object> candidates(@RequestParam(defaultValue="") String documentRef,@RequestParam(defaultValue="") String name,
             @RequestParam(defaultValue="0") int page,@RequestParam(defaultValue="20") int size) {
@@ -36,21 +38,31 @@ class Projects {
     @PostMapping
     ResponseEntity<?> create(@Valid @RequestBody Create r,@RequestHeader("Idempotency-Key") String key) {
         Actor a=Actor.current(); a.requireRole("EMPLOYEE");
-        ApiFailure.require("PROJECT_CODE".equals(identity),422,"PENDING_Q02");
+        ApiFailure.require("PROJECT_CODE".equals(identityPolicy),422,"PENDING_Q02");
         ApiFailure.require(!key.isBlank() && key.length()<=200,400,"INVALID_KEY");
         s.writable(a.id()); s.lockKey(a.id()+":"+key);
         String hash=s.hash(r);
         var receipts=s.db.queryForList("SELECT * FROM project_creation WHERE actor_id=? AND request_key=?",a.id(),key);
         if(!receipts.isEmpty()) {
             var last=receipts.getFirst(); ApiFailure.require(hash.equals(last.get("payload_hash")),409,"KEY_CONFLICT");
-            return ResponseEntity.ok(Map.of("projectId",last.get("project_id"),"membershipId",last.get("membership_id"),"version",1));
+            String existingCode=s.db.queryForObject("SELECT identity_key FROM project WHERE id=?",String.class,last.get("project_id"));
+            return ResponseEntity.ok(Map.of("projectId",last.get("project_id"),"membershipId",last.get("membership_id"),"identityKey",Objects.toString(existingCode,""),"version",1));
         }
         UUID p=UUID.randomUUID(),m=UUID.randomUUID();
-        s.db.update("INSERT INTO project(id,name,document_ref,identity_key,created_by) VALUES(?,?,?,?,?)",p,r.name.strip(),r.documentRef,r.identityKey.strip(),a.id());
+        String code=r.identityKey==null || r.identityKey.isBlank()?nextProjectCode():r.identityKey.strip();
+        s.db.update("INSERT INTO project(id,name,document_ref,identity_key,created_by) VALUES(?,?,?,?,?)",p,r.name.strip(),r.documentRef,code,a.id());
         s.db.update("INSERT INTO membership(id,project_id,employee_id,assigned_target) VALUES(?,?,?,?)",m,p,a.id(),r.assignedTarget);
         s.db.update("INSERT INTO project_creation VALUES(?,?,?,?,?)",a.id(),key,hash,p,m);
         s.audit(p,a.id(),"CREATED","project",p);
-        return ResponseEntity.status(201).body(Map.of("projectId",p,"membershipId",m,"version",1));
+        return ResponseEntity.status(201).body(Map.of("projectId",p,"membershipId",m,"identityKey",code,"version",1));
+    }
+    private String nextProjectCode() {
+        while(true) {
+            long next=Objects.requireNonNull(s.db.queryForObject("SELECT nextval('project_code_seq')",Long.class));
+            String candidate=Long.toString(next);
+            if(!Boolean.TRUE.equals(s.db.queryForObject("SELECT EXISTS(SELECT 1 FROM project WHERE identity_key=?)",Boolean.class,candidate)))
+                return candidate;
+        }
     }
     @PostMapping("/{p}/memberships/self")
     ResponseEntity<?> join(@PathVariable UUID p,@Valid @RequestBody Join r) {
@@ -77,7 +89,7 @@ class Projects {
             @RequestParam(defaultValue="0") int page,@RequestParam(defaultValue="20") int size) {
         UUID e=Actor.current().scope(employeeId);
         return s.page("""
-            SELECT p.id,p.name,p.identity_key AS "identityKey",p.created_by AS "createdBy",m.id AS "membershipId",
+            SELECT p.id,p.name,p.identity_key AS "identityKey",p.document_ref AS "documentRef",p.created_by AS "createdBy",m.id AS "membershipId",
                    coalesce((SELECT status FROM schedule WHERE project_id=p.id ORDER BY revision DESC LIMIT 1),'NONE') AS "scheduleStatus",
                    (SELECT avg(100.0*n.green/nullif(n.total,0)) FROM member_progress n WHERE n.membership_id=m.id) progress,
                    'MEAN_12' AS "formulaStatus"
@@ -85,9 +97,41 @@ class Projects {
             ORDER BY p.created_at DESC,p.id
             """,page,size,e,history);
     }
+    @PostMapping("/{p}/memberships")
+    ResponseEntity<?> share(@PathVariable UUID p,@Valid @RequestBody Share r,@RequestAttribute String requestId) {
+        Actor a=Actor.current();
+        if("DIRECTOR".equals(a.role())) {
+            s.one("SELECT id FROM project WHERE id=? FOR UPDATE",p);
+        } else {
+            a.requireRole("EMPLOYEE");
+            s.writable(a.id());
+            s.member(p,a.id(),false);
+            var proj=s.one("SELECT created_by FROM project WHERE id=? FOR UPDATE",p);
+            ApiFailure.require(a.id().equals(proj.get("created_by")),403,"CREATOR_REQUIRED");
+        }
+        identity.employee(r.employeeId(),requestId);
+        var existing=s.db.queryForList("SELECT id,ended_at FROM membership WHERE project_id=? AND employee_id=?",p,r.employeeId());
+        boolean newMember=existing.isEmpty();
+        UUID m;
+        if(newMember) {
+            m=UUID.randomUUID();
+            s.db.update("INSERT INTO membership(id,project_id,employee_id,assigned_target) VALUES(?,?,?,?)",m,p,r.employeeId(),r.assignedTarget());
+            s.audit(p,a.id(),"SHARED","membership",m);
+        } else {
+            var row=existing.getFirst();
+            ApiFailure.require(row.get("ended_at")==null,409,"MEMBERSHIP_ENDED");
+            m=(UUID)row.get("id");
+        }
+        return ResponseEntity.status(newMember?201:200).body(Map.of("membershipId",m,"employeeId",r.employeeId(),"projectId",p,"alreadyMember",!newMember));
+    }
     @GetMapping("/{p}/memberships")
     Map<String,Object> members(@PathVariable UUID p,@RequestParam(defaultValue="0") int page,@RequestParam(defaultValue="20") int size) {
-        Actor.current().requireRole("DIRECTOR");
+        Actor a=Actor.current();
+        if(!"DIRECTOR".equals(a.role())) {
+            a.requireRole("EMPLOYEE");
+            var proj=s.one("SELECT created_by FROM project WHERE id=?",p);
+            ApiFailure.require(a.id().equals(proj.get("created_by")),403,"CREATOR_REQUIRED");
+        }
         return s.page("SELECT id,employee_id AS \"employeeId\",joined_at AS \"joinedAt\",confirmed_at AS \"confirmedAt\" FROM membership WHERE project_id=? AND ended_at IS NULL ORDER BY joined_at,id",page,size,p);
     }
     @PostMapping("/{p}/memberships/{m}/confirm")
